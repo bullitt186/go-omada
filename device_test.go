@@ -1,6 +1,7 @@
 package omada
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -8,7 +9,7 @@ import (
 
 func TestGetDevices(t *testing.T) {
 
-	devices, err := testController.GetDevices()
+	devices, err := testController.GetDevices(context.Background())
 	if err != nil {
 		t.Fatalf("test failure on 'GetDevices': %v", err)
 	}

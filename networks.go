@@ -1,6 +1,7 @@
 package omada
 
 import (
+	"context"
 	"fmt"
 	"sort"
 )
@@ -24,24 +25,26 @@ type OmadaNetwork struct {
 	Subnet  string `json:"gatewaySubnet"`
 }
 
-func (c *Controller) GetNetworks() ([]OmadaNetwork, error) {
+func (c *Controller) GetNetworks(ctx context.Context) ([]OmadaNetwork, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
 	path := fmt.Sprintf("api/v2/sites/%s/setting/lan/networks", c.siteId)
-	queryParams := map[string]string{
-		"currentPage":     "1",
-		"currentPageSize": "999",
-	}
-	res, err := invokeRequest[GetNetworksResponse](c, path, queryParams)
+
+	networks, err := paginate(func(page, pageSize int) ([]OmadaNetwork, int, error) {
+		res, err := invokeRequest[GetNetworksResponse](c, ctx, path, pageParams(page, pageSize))
+		if err != nil {
+			return nil, 0, err
+		}
+		if res.ErrorCode != 0 {
+			return nil, 0, fmt.Errorf("failed to get list of networks: code='%d', message='%s'", res.ErrorCode, res.Msg)
+		}
+		return res.Result.Data, res.Result.TotalRows, nil
+	})
 	if err != nil {
 		return nil, err
 	}
 
-	if res.ErrorCode != 0 {
-		err = fmt.Errorf("failed to get list of networks: code='%d', message='%s'", res.ErrorCode, res.Msg)
-		return nil, err
-	}
-
-	networks := res.Result.Data
 	sort.Slice(networks, func(i, j int) bool {
 		return networks[i].Name < networks[j].Name
 	})

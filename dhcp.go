@@ -1,6 +1,7 @@
 package omada
 
 import (
+	"context"
 	"fmt"
 )
 
@@ -28,22 +29,20 @@ type DhcpReservation struct {
 	ClientName           string `json:"clientName"`
 }
 
-func (c *Controller) GetDhcpReservations() ([]DhcpReservation, error) {
+func (c *Controller) GetDhcpReservations(ctx context.Context) ([]DhcpReservation, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
 	path := fmt.Sprintf("api/v2/sites/%s/setting/service/dhcp", c.siteId)
-	queryParams := map[string]string{
-		"currentPage":     "1",
-		"currentPageSize": "999",
-	}
-	res, err := invokeRequest[dhcpReservationResponse](c, path, queryParams)
-	if err != nil {
-		return nil, err
-	}
 
-	if res.ErrorCode != 0 {
-		err = fmt.Errorf("failed to get list of dhcp reservation: code='%d', message='%s'", res.ErrorCode, res.Msg)
-		return nil, err
-	}
-
-	return res.Result.Data, nil
+	return paginate(func(page, pageSize int) ([]DhcpReservation, int, error) {
+		res, err := invokeRequest[dhcpReservationResponse](c, ctx, path, pageParams(page, pageSize))
+		if err != nil {
+			return nil, 0, err
+		}
+		if res.ErrorCode != 0 {
+			return nil, 0, fmt.Errorf("failed to get list of dhcp reservation: code='%d', message='%s'", res.ErrorCode, res.Msg)
+		}
+		return res.Result.Data, res.Result.TotalRows, nil
+	})
 }

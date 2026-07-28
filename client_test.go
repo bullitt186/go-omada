@@ -1,6 +1,7 @@
 package omada
 
 import (
+	"context"
 	"net"
 	"testing"
 
@@ -11,7 +12,7 @@ func TestGetClientsOpenAPI(t *testing.T) {
 	server, c := setupOpenAPITestServer(t)
 	defer server.Close()
 
-	clients, err := c.GetClients()
+	clients, err := c.GetClients(context.Background())
 	if err != nil {
 		t.Fatalf("test failure on 'GetClients' (OpenAPI): %v", err)
 	}
@@ -25,7 +26,7 @@ func TestGetClientsOpenAPI(t *testing.T) {
 
 func TestGetClients(t *testing.T) {
 
-	clients, err := testController.GetClients()
+	clients, err := testController.GetClients(context.Background())
 	if err != nil {
 		t.Fatalf("test failure on 'GetClients': %v", err)
 	}

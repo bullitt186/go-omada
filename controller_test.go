@@ -1,6 +1,7 @@
 package omada
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"net/http"
@@ -23,11 +24,11 @@ func TestMain(m *testing.M) {
 	defer testServer.Close()
 
 	testController = New(testServer.URL)
-	err := testController.GetControllerInfo()
+	err := testController.GetControllerInfo(context.Background())
 	if err != nil {
 		log.Fatalf("test failure on 'GetControllerInfo': %v", err)
 	}
-	err = testController.Login("user", "pass")
+	err = testController.Login(context.Background(), "user", "pass")
 	if err != nil {
 		log.Fatalf("test failure on 'Login': %v", err)
 	}
@@ -102,10 +103,10 @@ func setupOpenAPITestServer(t *testing.T) (*httptest.Server, Controller) {
 
 	server := newTestServer(routes)
 	c := New(server.URL)
-	if err := c.GetControllerInfo(); err != nil {
+	if err := c.GetControllerInfo(context.Background()); err != nil {
 		t.Fatal("GetControllerInfo:", err)
 	}
-	if err := c.Login("user", "pass"); err != nil {
+	if err := c.Login(context.Background(), "user", "pass"); err != nil {
 		t.Fatal("Login:", err)
 	}
 	if err := c.SetSite("Home"); err != nil {

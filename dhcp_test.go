@@ -1,6 +1,7 @@
 package omada
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -8,7 +9,7 @@ import (
 
 func TestDhcp(t *testing.T) {
 
-	reservations, err := testController.GetDhcpReservations()
+	reservations, err := testController.GetDhcpReservations(context.Background())
 	if err != nil {
 		t.Fatalf("test failure on 'GetDhcpReservations': %v", err)
 	}

@@ -1,6 +1,7 @@
 package omada
 
 import (
+	"context"
 	"fmt"
 	"sort"
 )
@@ -136,14 +137,15 @@ type Device struct {
 	DnsName          string
 }
 
-func (c *Controller) GetDevices() ([]Device, error) {
+func (c *Controller) GetDevices(ctx context.Context) ([]Device, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
+	// ponytail: not paginated — this endpoint returns a bare array with no
+	// totalRows, so there is nothing to page against. Device counts are small.
 	path := fmt.Sprintf("api/v2/sites/%s/devices", c.siteId)
-	queryParams := map[string]string{
-		"currentPage":     "1",
-		"currentPageSize": "999",
-	}
-	res, err := invokeRequest[deviceResponse](c, path, queryParams)
+	queryParams := pageParams(1, defaultPageSize)
+	res, err := invokeRequest[deviceResponse](c, ctx, path, queryParams)
 	if err != nil {
 		return nil, err
 	}

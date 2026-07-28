@@ -2,50 +2,146 @@ package omada
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"regexp"
+	"time"
 )
 
 var loginRedirectPattern = regexp.MustCompile(`/login$`)
 
-// doRequest executes the request built by buildReq. If the response is a 302
-// redirect to /login, it refreshes the session and retries once.
-func (c *Controller) doRequest(buildReq func() (*http.Request, error)) (*http.Response, error) {
-	req, err := buildReq()
-	if err != nil {
-		return nil, err
-	}
-	res, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
+// maxAttempts bounds how many times fetch rebuilds and resends a request. One
+// retry covers a stale session or a gateway dropping a single connection;
+// more would just pile load onto an appliance that is already struggling.
+const maxAttempts = 2
 
-	if res.StatusCode != http.StatusFound {
-		return res, nil
-	}
+// retryBackoff is the pause before resending after a transport-level failure.
+const retryBackoff = 500 * time.Millisecond
 
-	res.Body.Close()
-	location := res.Header.Get("Location")
-	if !loginRedirectPattern.MatchString(location) {
-		return nil, fmt.Errorf("unexpected response: redirect to %s", location)
-	}
-	if err := c.refreshLogin(); err != nil {
-		return nil, err
-	}
+// Session-expiry codes the controller returns inside a 200 response body.
+// Fusion signals an expired session this way as often as with a 302 or a 401.
+const (
+	errTokenExpired = -44112
+	errTokenInvalid = -44113
+)
 
-	req, err = buildReq()
-	if err != nil {
-		return nil, err
-	}
-	return c.httpClient.Do(req)
+// errSessionRejected is returned when a request still fails after the session
+// has been refreshed and the request resent.
+var errSessionRejected = errors.New("request rejected after session refresh")
+
+// errorCodeEnvelope peeks at the errorCode every Omada response carries, so an
+// expired session can be spotted before decoding the body into its real type.
+type errorCodeEnvelope struct {
+	ErrorCode int `json:"errorCode"`
 }
 
-func invokeRequest[T any](c *Controller, path string, queryParams map[string]string) (*T, error) {
+// setRequestHeaders applies the headers the controller expects on every
+// request. Omada-Request-Source used to be set only on the OpenAPI clients
+// POST; the Fusion gateway is markedly less flaky when it is present on all
+// requests, including the plain api/v2 GETs.
+func (c *Controller) setRequestHeaders(req *http.Request) {
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Csrf-Token", c.token)
+	req.Header.Set("Omada-Request-Source", "web-local")
+}
 
-	address, err := url.JoinPath(c.baseURL, c.controllerId, path)
+// fetch sends the request built by buildReq and returns the raw response body.
+// It retries once on a transport failure, a 302 redirect to /login, an HTTP
+// 401, or a session-expiry errorCode in the body — the four ways the
+// controller reports a session it no longer accepts.
+//
+// Callers must hold c.mu.
+func (c *Controller) fetch(ctx context.Context, buildReq func() (*http.Request, error)) ([]byte, error) {
+	var lastErr error
+
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(retryBackoff):
+			}
+		}
+
+		req, err := buildReq()
+		if err != nil {
+			return nil, err
+		}
+
+		res, err := c.httpClient.Do(req)
+		if err != nil {
+			// Transport failure: connection reset, timeout, TLS error. These
+			// are exactly what a busy Fusion gateway produces, and they are
+			// worth one retry before failing the whole update cycle.
+			lastErr = err
+			continue
+		}
+
+		body, retry, err := c.readResponse(ctx, res)
+		if err != nil {
+			return nil, err
+		}
+		if !retry {
+			return body, nil
+		}
+		lastErr = errSessionRejected
+	}
+
+	return nil, lastErr
+}
+
+// readResponse consumes res and reports whether the caller should resend the
+// request. It refreshes the session before asking for a resend.
+func (c *Controller) readResponse(ctx context.Context, res *http.Response) (body []byte, retry bool, err error) {
+	defer res.Body.Close()
+
+	switch {
+	case res.StatusCode == http.StatusFound:
+		location := res.Header.Get("Location")
+		if !loginRedirectPattern.MatchString(location) {
+			return nil, false, fmt.Errorf("unexpected response: redirect to %s", location)
+		}
+	case res.StatusCode == http.StatusUnauthorized:
+		// Fall through to the session refresh below.
+	case res.StatusCode != http.StatusOK:
+		return nil, false, fmt.Errorf("status code: %d", res.StatusCode)
+	default:
+		body, err = io.ReadAll(res.Body)
+		if err != nil {
+			return nil, false, err
+		}
+		var env errorCodeEnvelope
+		// A body that is not the standard envelope is left alone here; the
+		// caller will reject it when it fails to decode into its real type.
+		if json.Unmarshal(body, &env) == nil &&
+			(env.ErrorCode == errTokenExpired || env.ErrorCode == errTokenInvalid) {
+			break
+		}
+		return body, false, nil
+	}
+
+	if err := c.refreshLogin(ctx); err != nil {
+		return nil, false, err
+	}
+	return nil, true, nil
+}
+
+// invokeRequest GETs a path relative to baseURL + controllerId.
+func invokeRequest[T any](c *Controller, ctx context.Context, path string, queryParams map[string]string) (*T, error) {
+	return invokeGet[T](c, ctx, queryParams, c.controllerId, path)
+}
+
+// invokeGet GETs baseURL joined with pathParts. Unlike invokeRequest it does
+// not assume the controller id comes first — the OpenAPI routes carry it in
+// the middle of the path.
+func invokeGet[T any](c *Controller, ctx context.Context, queryParams map[string]string, pathParts ...string) (*T, error) {
+
+	address, err := url.JoinPath(c.baseURL, pathParts...)
 	if err != nil {
 		return nil, err
 	}
@@ -61,27 +157,21 @@ func invokeRequest[T any](c *Controller, path string, queryParams map[string]str
 	omadaUrl.RawQuery = values.Encode()
 
 	buildReq := func() (*http.Request, error) {
-		req, err := http.NewRequest("GET", omadaUrl.String(), nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, omadaUrl.String(), nil)
 		if err != nil {
 			return nil, err
 		}
-		req.Header.Set("Accept", "application/json")
-		req.Header.Add("Csrf-Token", c.token)
+		c.setRequestHeaders(req)
 		return req, nil
 	}
 
-	res, err := c.doRequest(buildReq)
+	body, err := c.fetch(ctx, buildReq)
 	if err != nil {
 		return nil, err
 	}
-	defer res.Body.Close()
-
-	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("status code: %d", res.StatusCode)
-	}
 
 	var out T
-	if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
+	if err := json.Unmarshal(body, &out); err != nil {
 		return nil, err
 	}
 
@@ -90,8 +180,8 @@ func invokeRequest[T any](c *Controller, path string, queryParams map[string]str
 }
 
 // invokePostRequest sends a POST to baseURL+path (controllerId is NOT prepended)
-// with the given body marshalled as JSON and any extra headers.
-func invokePostRequest[T any](c *Controller, path string, body any, extraHeaders map[string]string) (*T, error) {
+// with the given body marshalled as JSON.
+func invokePostRequest[T any](c *Controller, ctx context.Context, path string, body any) (*T, error) {
 
 	address, err := url.JoinPath(c.baseURL, path)
 	if err != nil {
@@ -104,31 +194,22 @@ func invokePostRequest[T any](c *Controller, path string, body any, extraHeaders
 	}
 
 	buildReq := func() (*http.Request, error) {
-		req, err := http.NewRequest("POST", address, bytes.NewBuffer(bodyJSON))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, address, bytes.NewBuffer(bodyJSON))
 		if err != nil {
 			return nil, err
 		}
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "application/json")
-		req.Header.Add("Csrf-Token", c.token)
-		for k, v := range extraHeaders {
-			req.Header.Set(k, v)
-		}
+		c.setRequestHeaders(req)
 		return req, nil
 	}
 
-	res, err := c.doRequest(buildReq)
+	resBody, err := c.fetch(ctx, buildReq)
 	if err != nil {
 		return nil, err
 	}
-	defer res.Body.Close()
-
-	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("status code: %d", res.StatusCode)
-	}
 
 	var out T
-	if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
+	if err := json.Unmarshal(resBody, &out); err != nil {
 		return nil, err
 	}
 

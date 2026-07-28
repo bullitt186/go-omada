@@ -2,6 +2,7 @@ package omada
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -10,10 +11,17 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"sync"
 	"time"
 )
 
 type Controller struct {
+	// mu serialises every operation that touches session state. It is a
+	// pointer so New can keep returning a Controller by value. Without it a
+	// caller refreshing the session concurrently with a data fetch can swap
+	// the cookie jar out from under an in-flight request.
+	mu *sync.Mutex
+
 	httpClient    *http.Client
 	baseURL       string
 	controllerId  string
@@ -23,6 +31,11 @@ type Controller struct {
 	Sites         map[string]string
 	user          string
 	pass          string
+
+	// useV1Clients latches on once the controller has told us the v2 clients
+	// endpoint is unsupported, so the fallback costs one failed call, not one
+	// per refresh.
+	useV1Clients bool
 }
 
 type ControllerInfo struct {
@@ -102,18 +115,23 @@ func New(baseURL string) Controller {
 	}
 
 	return Controller{
+		mu:         &sync.Mutex{},
 		httpClient: httpClient,
 		baseURL:    baseURL,
 	}
 }
 
-func (c *Controller) GetControllerInfo() error {
+func (c *Controller) GetControllerInfo(ctx context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
+	// /api/info is unauthenticated, so this deliberately bypasses fetch: there
+	// is no session to refresh yet, and callers already retry on failure.
 	address, err := url.JoinPath(c.baseURL, "/api/info")
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequest("GET", address, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
 	if err != nil {
 		return err
 	}
@@ -145,7 +163,14 @@ func (c *Controller) GetControllerInfo() error {
 
 }
 
-func (c *Controller) Login(user string, pass string) error {
+func (c *Controller) Login(ctx context.Context, user string, pass string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.login(ctx, user, pass)
+}
+
+// login performs the web login. Callers must hold c.mu.
+func (c *Controller) login(ctx context.Context, user string, pass string) error {
 
 	c.user = user
 	c.pass = pass
@@ -165,12 +190,13 @@ func (c *Controller) Login(user string, pass string) error {
 		return err
 	}
 
-	req, err := http.NewRequest("POST", endpoint, bytes.NewBuffer(loginJSON))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewBuffer(loginJSON))
 	if err != nil {
 		return err
 	}
 
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Omada-Request-Source", "web-local")
 	res, err := c.httpClient.Do(req)
 	if err != nil {
 		return err
@@ -193,7 +219,7 @@ func (c *Controller) Login(user string, pass string) error {
 
 	c.token = login.Result.Token
 
-	err = c.getSites()
+	err = c.getSites(ctx)
 	if err != nil {
 		return err
 	}
@@ -202,12 +228,11 @@ func (c *Controller) Login(user string, pass string) error {
 
 }
 
-func (c *Controller) refreshLogin() error {
+// refreshLogin discards the session and logs in again. Callers must hold c.mu
+// — it replaces the cookie jar wholesale, which would otherwise strip the
+// cookies off a request that is already in flight.
+func (c *Controller) refreshLogin(ctx context.Context) error {
 	jar, _ := cookiejar.New(nil)
 	c.httpClient.Jar = jar
-	err := c.Login(c.user, c.pass)
-	if err != nil {
-		return err
-	}
-	return nil
+	return c.login(ctx, c.user, c.pass)
 }
